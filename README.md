@@ -1,19 +1,19 @@
-# Motion120 v0.1 — 第一轮实验
+# Motion120 v0.2 — 全屏捕获实验
 
-目标：iPhone 14 Pro Max，普通签名，非越狱，无画中画。不是已经实现全局 120Hz 的产品。
+实验项目，不是已实现全局120Hz的产品。V0.1 真机证明本应用 CADisplayLink 可接近120Hz，未证明全局高刷。V0.2 保留 A，改进 B，并加入 C：iOS 27 ScreenCaptureKit 全屏捕获；用户明确同意共享，不读画面、不保存、不编码、不联网、不启用麦克风或摄像头。系统仍有捕获开销和捕获提示。
 
-## Windows 云端编译
-1. 解压 ZIP，打开 https://github.com/new 创建名为 Motion120 的仓库（公开仓库标准 runner 通常免费；私有仓库可能计费，先查看额度）。不要上传证书、私钥或描述文件。
-2. 把解压后的 `App`、`Broadcast`、`project.yml` 和 `README.md` 上传到仓库根目录。将 `.github/workflows/build.yml` 一并上传；若网页未上传隐藏目录，在仓库 Add file → Create new file，文件名写 `.github/workflows/build.yml`，复制 ZIP 内同名文件内容并提交。
-3. 打开 Actions → Build Motion120 unsigned IPA → Run workflow（若 push 已启动，直接查看运行记录）。构建成功后在运行页面底部 Artifacts 下载 Motion120-v0.1-unsigned，解压得到 IPA。
-4. 将 IPA 导入全能签，使用现有有效证书签名。需保留并正确签名内嵌 `PlugIns/MotionCapture.appex`，扩展 ID 应为主 App ID 加 `.capture`。不要强制删除扩展或仅签主程序。第三方证书/签名工具未必支持此扩展，安装或广播失败应记录报错，不要关闭系统安全机制。
+## 更新现有 GitHub 仓库
+解压 ZIP，把 App、Broadcast、project.yml、README.md 上传至现有 Motion120 仓库根目录（同名文件覆盖）。再将 `.github/workflows/build.yml` 更新为本 ZIP 同名文件的全部内容。请确认 `App/CaptureLab.swift` 已上传。不要上传证书或私钥。
+
+Actions 自动触发 xcode-27 构建；若没有触发，选 Build Motion120 unsigned IPA → Run workflow → xcode-27。C 模式需要 iOS 27 SDK；Intel runner 不支持 Xcode 27。可手动选择 macos-26-intel 生成 A/B 备用版，但它没有 C 模式。ARM 云端资源可能排队。成功后在 Artifacts 下载 Motion120-v0.2-unsigned，解压得到 IPA。全能签签名时保留广播扩展，使用有效证书。无需新仓库。
 
 ## 真机测试
-- A：打开工具，先在默认模式测量，再打开 120/120/120 请求，滑动测试列表。结果是本应用回调频率，不等于面板实际刷新率。
-- B：停止 A 测量，确认原有高刷小窗和系统录屏已关闭。点击 B 的系统广播按钮，选择 Motion120 轻量捕获，开始广播后回桌面，测试设置、知乎等。与原生、现有小窗高刷对照。不要打开包含敏感信息的页面；系统捕获提示是正常现象。用控制中心停止广播。若明显卡顿或发热，立即停止。
-- 回报：能否安装、能否启动广播、桌面/设置/知乎滑动感觉是否改善，是否发热、卡顿。A 测试的回调频率及 P95 可选。
+1. 关闭旧高刷、系统录屏和低电量模式。停止 A 测量、B 广播（如有）。
+2. 在 C 选择 128px、120fps，点击开始全屏实验，在系统选择器确认共享整个屏幕。看到捕获已启动后回桌面/设置/知乎滑动约15秒，回来查看累计视频回调、距最近回调秒数。停止。
+3. 用 60fps、30fps 分别重复，每次先停止上一次。对比原生及原先小窗方案。若卡顿、发热立刻停止；不要打开敏感界面。可使用系统捕获控制停止。
+4. 截图 C 模块并报告哪种模式下桌面实际更顺滑、是否卡顿。捕获回调速率不等于面板刷新率。B 的系统捕获状态不区分录屏/镜像/广播来源。
 
-## 原版对应关系与边界
-原 DEB com.hx.120 v2.2 的 MotionX.dylib 为 arm64e，依赖 libsubstrate，注入 SpringBoard、backboardd、replayd 等。静态检查发现 CADisplayLink、setPreferredFrameRateRange:、CADynamicFrameRateSource、SBProMotionPolicy、FigScreenCaptureController 等字符串及 120 的整数和浮点常数。A 使用公开 API 独立复现本应用的帧率请求；B 用 ReplayKit 广播扩展探索捕获状态，不移植系统 Hook，也不能设置全局捕获帧率或分辨率。B 不复制、保留、编码、写盘、联网或读取缓冲内容，系统自身仍会捕获并传递样本。
+## 边界
+C 的 minimumFrameInterval 是捕获速率上限，不是显示刷新率命令；低分辨率输出不保证系统内部合成负担下降。应用后台运行、系统共享、签名及 SDK 兼容性都需真机验证。未复刻 MotionX 的系统进程注入，不使用原版二进制，不添加绕过系统安全的代码。源代码经过 Linux Swift 语法解析及配置检查，未使用 Xcode 编译或真机验证。
 
-源代码独立编写，未包含原插件二进制。未在 macOS Xcode 或真机编译/运行验证；构建工作流需实际运行才有 IPA。普通签名不能获得系统注入权限，本工程不能保证全局 120Hz。若签名工具改变 bundle ID，须同时正确处理扩展 ID。
+参考：https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-on-ios

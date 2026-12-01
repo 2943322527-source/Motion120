@@ -54,12 +54,24 @@ final class FrameProbe: NSObject, ObservableObject {
     }
 }
 
+func embeddedBroadcastID() -> String? {
+    guard let dir = Bundle.main.builtInPlugInsURL,
+          let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+    for url in urls where url.pathExtension == "appex" {
+        if let bundle = Bundle(url: url),
+           let ext = bundle.infoDictionary?["NSExtension"] as? [String: Any],
+           ext["NSExtensionPointIdentifier"] as? String == "com.apple.broadcast-services-upload" {
+            return bundle.bundleIdentifier
+        }
+    }
+    return nil
+}
+
 struct BroadcastPicker: UIViewRepresentable {
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
         let picker = RPSystemBroadcastPickerView(frame: .zero)
-        if let bundle = Bundle.main.bundleIdentifier {
-            picker.preferredExtension = bundle + ".capture"
-        }
+        picker.preferredExtension = embeddedBroadcastID()
+        picker.tintColor = .label
         picker.showsMicrophoneButton = false
         return picker
     }
@@ -70,13 +82,14 @@ struct LabView: View {
     @StateObject private var probe = FrameProbe()
     @State private var fixed = false
     @State private var measuring = false
+    @State private var captured = false
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("实验版 0.1 · 非越狱").font(.subheadline).foregroundStyle(.secondary)
+                    Text("实验版 0.2 · 非越狱").font(.subheadline).foregroundStyle(.secondary)
                     GroupBox("A · 本应用帧率测试") {
                         VStack(alignment: .leading, spacing: 12) {
                             Toggle("请求 120 / 120 / 120 Hz", isOn: $fixed)
@@ -94,15 +107,21 @@ struct LabView: View {
                     }
                     GroupBox("B · 无画中画全局实验") {
                         VStack(alignment: .leading, spacing: 10) {
+                            Text("扩展标识：\(embeddedBroadcastID() ?? "未发现内嵌广播扩展")")
+                                .font(.footnote).textSelection(.enabled)
+                            Text(captured ? "系统报告：屏幕正在被捕获（不一定来自本工具）" : "系统报告：未检测到屏幕捕获")
                             HStack {
-                                Text("点击右侧系统按钮，选择 Motion120 轻量捕获并开始广播。")
+                                Text("点击右侧系统广播按钮")
                                 Spacer()
-                                BroadcastPicker().frame(width: 52, height: 52)
+                                BroadcastPicker().frame(width: 60, height: 60)
+                                    .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                             }
+                            Text("若按钮不可见，打开控制中心，长按录屏按钮，选择 Motion120 轻量捕获。若列表没有该项，请检查签名时是否保留扩展。")
                             Text("启动后返回桌面或其他 App 测试。通过控制中心的屏幕广播按钮停止。系统会显示捕获提示。")
                             Text("扩展直接丢弃每个视频和音频缓冲区，不编码、不存储、不发送。系统仍有捕获开销；不保证全局高刷。")
                         }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    NewCaptureSection()
                     Text("滑动测试区").font(.headline)
                     LazyVStack(spacing: 8) {
                         ForEach(0..<100) { index in
@@ -116,7 +135,11 @@ struct LabView: View {
                     }
                 }.padding()
             }.navigationTitle("Motion120")
+        }.onAppear { captured = UIScreen.main.isCaptured }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+            captured = UIScreen.main.isCaptured
         }.onChange(of: phase) { value in
+            if value == .active { captured = UIScreen.main.isCaptured }
             if value != .active { measuring = false; probe.stop() }
         }.onDisappear { probe.stop(); measuring = false }
     }
