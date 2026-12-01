@@ -1,13 +1,19 @@
 name: Build Motion120 unsigned IPA
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'xcode-27 = C mode; macos-26-intel = fallback A/B only'
+        type: choice
+        options: [xcode-27, macos-26-intel]
+        default: xcode-27
   push:
     branches: [main]
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +25,11 @@ jobs:
       - name: Build for iPhone
         run: |
           set -o pipefail
-          xcodebuild -project Motion120.xcodeproj -scheme Motion120 -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK: $SDK"
+          FLAGS='$(inherited)'
+          if [[ "${SDK%%.*}" -ge 27 ]]; then FLAGS='$(inherited) MOTION_SCK'; fi
+          xcodebuild -project Motion120.xcodeproj -scheme Motion120 -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' SWIFT_ACTIVE_COMPILATION_CONDITIONS="$FLAGS" build
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
@@ -29,11 +39,11 @@ jobs:
           mkdir -p package/Payload
           ditto "$APP" package/Payload/Motion120.app
           cd package
-          /usr/bin/zip -qry ../Motion120-v0.1-unsigned.ipa Payload
+          /usr/bin/zip -qry ../Motion120-v0.2-unsigned.ipa Payload
           cd ..
-          unzip -t Motion120-v0.1-unsigned.ipa
+          unzip -t Motion120-v0.2-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Motion120-v0.1-unsigned
-          path: Motion120-v0.1-unsigned.ipa
+          name: Motion120-v0.2-unsigned
+          path: Motion120-v0.2-unsigned.ipa
           if-no-files-found: error
