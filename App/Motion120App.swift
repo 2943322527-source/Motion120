@@ -13,15 +13,26 @@ struct Motion120App: App {
 // CADisplayLink callbacks are a local measurement, not a panel refresh-rate sensor.
 final class FrameProbe: NSObject, ObservableObject {
     @Published private(set) var hz = 0.0
+    @Published private(set) var p50 = 0.0
     @Published private(set) var p95 = 0.0
+    @Published private(set) var p99 = 0.0
     @Published private(set) var samples = 0
+    @Published private(set) var slowPercent = 0.0
+    @Published private(set) var backgroundReport = "尚未进行后台实验"
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private var start: CFTimeInterval = 0
     private var intervals: [Double] = []
+    private var backgroundStart: Double?
+    private var backgroundCallbacks = 0
+    private var lastBackgroundCallback: Double?
+    private var observeBackground = false
 
-    func begin(fixed: Bool) {
+    func begin(fixed: Bool, backgroundTest: Bool = false) {
         stop()
+        observeBackground = backgroundTest
+        hz = 0; p50 = 0; p95 = 0; p99 = 0; samples = 0; slowPercent = 0
+        if backgroundTest { backgroundReport = "请回桌面 15 秒后再返回；不申请后台保活。" }
         let display = CADisplayLink(target: self, selector: #selector(tick(_:)))
         if fixed {
             display.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
@@ -30,26 +41,50 @@ final class FrameProbe: NSObject, ObservableObject {
         link = display
     }
     func stop() {
-        link?.invalidate()
-        link = nil
+        link?.invalidate(); link = nil
         last = 0; start = 0; intervals.removeAll(keepingCapacity: true)
-        hz = 0; p95 = 0; samples = 0
+        backgroundStart = nil; observeBackground = false
+        // Keep the last complete foreground window visible for comparison.
+    }
+    func enteredBackground() {
+        guard observeBackground, link != nil, backgroundStart == nil else { return }
+        backgroundStart = ProcessInfo.processInfo.systemUptime
+        backgroundCallbacks = 0; lastBackgroundCallback = nil
+        last = 0; intervals.removeAll(keepingCapacity: true)
+    }
+    @discardableResult func returnedForeground() -> Bool {
+        guard let began = backgroundStart else { return false }
+        let seconds = ProcessInfo.processInfo.systemUptime - began
+        let lastText = lastBackgroundCallback.map { String(format: "最后一次后台回调在离开后 %.2f 秒", $0 - began) } ?? "未收到后台回调"
+        backgroundReport = String(format: "后台 %.1f 秒，观察到 %d 次回调；", seconds, backgroundCallbacks) + lastText
+        stop()
+        return true
     }
     @objc private func tick(_ sender: CADisplayLink) {
-        let now = sender.timestamp
+        if let began = backgroundStart {
+            if UIApplication.shared.applicationState == .background {
+                backgroundCallbacks += 1
+                lastBackgroundCallback = max(began, ProcessInfo.processInfo.systemUptime)
+            }
+            return
+        }
+        guard UIApplication.shared.applicationState == .active else { return }
+        // Monotonic wall-clock callback spacing, not panel scan-out timing.
+        let now = CACurrentMediaTime()
         guard last > 0 else { last = now; start = now; return }
-        let dt = now - last
-        last = now
-        guard dt > 0, dt < 1 else { start = now; intervals.removeAll(keepingCapacity: true); return }
+        let dt = now - last; last = now
+        guard dt > 0 else { return }
         intervals.append(dt)
-        if now - start >= 1, !intervals.isEmpty {
+        if now - start >= 2, !intervals.isEmpty {
             let sorted = intervals.sorted()
             hz = Double(sorted.count) / sorted.reduce(0, +)
-            let rank = max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1)
-            p95 = sorted[rank] * 1000
+            func percentile(_ q: Double) -> Double {
+                sorted[max(0, Int(ceil(Double(sorted.count) * q)) - 1)] * 1000
+            }
+            p50 = percentile(0.50); p95 = percentile(0.95); p99 = percentile(0.99)
             samples = sorted.count
-            start = now
-            intervals.removeAll(keepingCapacity: true)
+            slowPercent = 100 * Double(sorted.filter { $0 > 0.0125 }.count) / Double(sorted.count)
+            start = now; intervals.removeAll(keepingCapacity: true)
         }
     }
 }
@@ -83,29 +118,52 @@ struct LabView: View {
     @State private var fixed = false
     @State private var measuring = false
     @State private var captured = false
+    @State private var backgroundTest = false
+    @State private var animationMode = 0
+    @State private var animationRunning = false
+    @State private var thermal = ProcessInfo.processInfo.thermalState
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private var thermalLabel: String {
+        switch thermal {
+        case .nominal: return "正常"
+        case .fair: return "温热"
+        case .serious: return "较高"
+        case .critical: return "严重"
+        @unknown default: return "未知"
+        }
+    }
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("实验版 0.2 · 非越狱").font(.subheadline).foregroundStyle(.secondary)
+                    Text("实验版 0.3 · Intel 诊断版").font(.subheadline).foregroundStyle(.secondary)
                     GroupBox("A · 本应用帧率测试") {
                         VStack(alignment: .leading, spacing: 12) {
                             Toggle("请求 120 / 120 / 120 Hz", isOn: $fixed)
-                                .onChange(of: fixed) { value in if measuring { probe.begin(fixed: value) } }
+                                .onChange(of: fixed) { value in if measuring { probe.begin(fixed: value, backgroundTest: backgroundTest) } }
                             Button(measuring ? "停止测量" : "开始测量") {
                                 measuring.toggle()
-                                if measuring { probe.begin(fixed: fixed) } else { probe.stop() }
+                                if measuring { probe.begin(fixed: fixed, backgroundTest: backgroundTest) } else { probe.stop() }
                             }.buttonStyle(.borderedProminent)
                             Text("回调频率：\(probe.hz, specifier: "%.1f") Hz")
+                            Text("P50 回调间隔：\(probe.p50, specifier: "%.2f") ms")
+                            Text("P99 回调间隔：\(probe.p99, specifier: "%.2f") ms")
+                            Text("间隔超过 12.5ms 的比例：\(probe.slowPercent, specifier: "%.1f")%")
                             Text("P95 回调间隔：\(probe.p95, specifier: "%.2f") ms")
-                            Text("最近窗口间隔样本：\(probe.samples)")
+                            Text("最近两秒窗口样本：\(probe.samples)")
+                            Toggle("后台回调观察（不保活）", isOn: $backgroundTest).disabled(measuring)
+                            Text(probe.backgroundReport).font(.footnote).textSelection(.enabled)
+                            Button("复制诊断数据") {
+                                UIPasteboard.general.string = String(format: "Motion120 0.3 | 120请求=%@ | %.1fHz | P50 %.2fms | P95 %.2fms | P99 %.2fms | >12.5ms %.1f%% | n=%d", fixed ? "开" : "关", probe.hz, probe.p50, probe.p95, probe.p99, probe.slowPercent, probe.samples) + " | 温度状态：\(thermalLabel) | 低电量：\(lowPower) | " + probe.backgroundReport
+                            }.disabled(probe.samples == 0)
                             Text("仅测本应用 CADisplayLink 回调，不是屏幕物理刷新率，也不是其他 App 的帧率。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    GroupBox("B · 无画中画全局实验") {
+                    GroupBox("B · 轻量捕获对照") {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("扩展标识：\(embeddedBroadcastID() ?? "未发现内嵌广播扩展")")
                                 .font(.footnote).textSelection(.enabled)
@@ -121,7 +179,30 @@ struct LabView: View {
                             Text("扩展直接丢弃每个视频和音频缓冲区，不编码、不存储、不发送。系统仍有捕获开销；不保证全局高刷。")
                         }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    NewCaptureSection()
+                    GroupBox("C · Core Animation 动画实验") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("直接给动画设置帧率偏好，不依赖录屏。只影响本应用动画。测试时先停止 A 和 B，以免互相影响。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            Picker("动画帧率偏好", selection: $animationMode) {
+                                Text("默认").tag(0); Text("60").tag(60); Text("120").tag(120)
+                            }.pickerStyle(.segmented)
+                            Button(animationRunning ? "停止动画" : "开始动画") { animationRunning.toggle() }
+                                .buttonStyle(.borderedProminent).disabled(measuring || captured)
+                            AnimationTrack(mode: animationMode, running: animationRunning && !measuring && !captured && phase == .active)
+                                .frame(height: 92)
+                            Text("比较三个模式的移动圆点。120 是请求值，不是实测屏幕刷新率。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    GroupBox("D · 测试环境") {
+                        VStack(alignment: .leading) {
+                            Text("系统热状态：\(thermalLabel)（不是温度计）")
+                            Text("低电量模式：\(lowPower ? "开启" : "关闭")")
+                            Text("屏幕标称最大刷新率：\(UIScreen.main.maximumFramesPerSecond) Hz")
+                            Text("当前系统：\(UIDevice.current.systemVersion)")
+                            Text("当前捕获状态：\(captured ? "捕获中" : "未捕获")")
+                        }.frame(maxWidth: .infinity, alignment: .leading).font(.subheadline)
+                    }
                     Text("滑动测试区").font(.headline)
                     LazyVStack(spacing: 8) {
                         ForEach(0..<100) { index in
@@ -139,8 +220,21 @@ struct LabView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             captured = UIScreen.main.isCaptured
         }.onChange(of: phase) { value in
-            if value == .active { captured = UIScreen.main.isCaptured }
-            if value != .active { measuring = false; probe.stop() }
-        }.onDisappear { probe.stop(); measuring = false }
+            if value == .active {
+                captured = UIScreen.main.isCaptured
+                thermal = ProcessInfo.processInfo.thermalState
+                lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                if probe.returnedForeground() { measuring = false }
+            }
+            if value == .background {
+                animationRunning = false
+                if measuring && backgroundTest { probe.enteredBackground() }
+                else { measuring = false; probe.stop() }
+            }
+        }.onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            thermal = ProcessInfo.processInfo.thermalState
+        }.onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }.onDisappear { probe.stop(); measuring = false; animationRunning = false }
     }
 }
