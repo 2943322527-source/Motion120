@@ -5,6 +5,7 @@ import QuartzCore
 // One bounded, user-initiated diagnostic task. No renewal or persistent background mode.
 final class CombinedProbe: NSObject, ObservableObject {
     @Published private(set) var armed = false
+    @Published private(set) var blindUsable = false
     @Published private(set) var report = "尚未进行对照实验"
     private var display: CADisplayLink?
     private var heartbeat: Timer?
@@ -38,6 +39,7 @@ final class CombinedProbe: NSObject, ObservableObject {
 
     func arm(mode requested: Int, duration: Int) {
         if armed { finish(reason: "重新开始") }
+        blindUsable = false
         guard !UIScreen.main.isCaptured else {
             report = "请先停止屏幕广播、录屏及画中画高刷，再开始无捕获对照。"
             return
@@ -133,6 +135,15 @@ final class CombinedProbe: NSObject, ObservableObject {
         }
         // Include only seconds that could have been observed; mark incomplete last bin.
         let span = min(limit, end ?? 0)
+        // A trial must contain a substantial observed background interval, not just a transition.
+        // Keep rejection messages neutral in the blind UI.
+        blindUsable = (reason == "返回前台" || reason == "达到诊断上限")
+            && span >= 10 && (lastBeat ?? -100) >= span - 1.5
+            && !lastCapture && !UIScreen.main.isCaptured && !lowPowerStart
+            && !ProcessInfo.processInfo.isLowPowerModeEnabled
+            && ProcessInfo.processInfo.thermalState != .serious
+            && ProcessInfo.processInfo.thermalState != .critical
+            && (mode == 0 || ((lastFrame ?? -100) >= span - 1.5 && afterTwo > 0))
         let bins = min(counts.count, Int(ceil(span)))
         let table = (0..<bins).map { index in
             let partial = Double(index + 1) > span ? "*" : ""
@@ -141,7 +152,7 @@ final class CombinedProbe: NSObject, ObservableObject {
         let rem = remaining.map { String(format: "%.1f:%.1f", $0.0, $0.1) }.joined(separator: " ")
         let mean = span > 2 && mode != 0 ? String(format: "%.1fHz", Double(afterTwo) / (span - 2)) : "无"
         report = [
-            "Motion120 0.5 | 无捕获对照 | 请求=\(mode == 0 ? "无DisplayLink" : "\(mode)Hz") | 上限=\(Int(limit))s | 任务=\(taskNote)",
+            "Motion120 0.6 | 无捕获对照 | 请求=\(mode == 0 ? "无DisplayLink" : "\(mode)Hz") | 上限=\(Int(limit))s | 任务=\(taskNote)",
             "离开至结束=\(seconds(end)) | 帧回调=\(total) | 2秒后=\(afterTwo) | 2秒后全窗口平均=\(mean)",
             "最后帧=\(seconds(lastFrame)) | 最后计时器=\(seconds(lastBeat)) | P50=\(percentile(0.5)) | P95=\(percentile(0.95)) | P99=\(percentile(0.99)) | 间隔样本=\(sorted.count)",
             "每秒帧回调/计时器（*不满1秒）：\(table)",

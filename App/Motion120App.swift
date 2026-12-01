@@ -116,6 +116,7 @@ struct BroadcastPicker: UIViewRepresentable {
 struct LabView: View {
     @StateObject private var probe = FrameProbe()
     @StateObject private var combo = CombinedProbe()
+    @State private var blindActive = false
     @State private var comboRate = 120
     @State private var comboDuration = 20
     @State private var fixed = false
@@ -142,7 +143,11 @@ struct LabView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("实验版 0.5 · Intel 无捕获对照版").font(.subheadline).foregroundStyle(.secondary)
+                    Text("实验版 0.6 · Intel 随机盲测版").font(.subheadline).foregroundStyle(.secondary)
+                    BlindComparison(combo: combo, sessionActive: $blindActive, captured: captured) {
+                        probe.stop(); measuring = false; animationRunning = false
+                    }
+                    if !blindActive {
                     GroupBox("A · 本应用帧率测试") {
                         VStack(alignment: .leading, spacing: 12) {
                             Toggle("请求 120 / 120 / 120 Hz", isOn: $fixed)
@@ -160,7 +165,7 @@ struct LabView: View {
                             Toggle("后台回调观察（不保活）", isOn: $backgroundTest).disabled(measuring)
                             Text(probe.backgroundReport).font(.footnote).textSelection(.enabled)
                             Button("复制诊断数据") {
-                                UIPasteboard.general.string = String(format: "Motion120 0.5 | 120请求=%@ | %.1fHz | P50 %.2fms | P95 %.2fms | P99 %.2fms | >12.5ms %.1f%% | n=%d", fixed ? "开" : "关", probe.hz, probe.p50, probe.p95, probe.p99, probe.slowPercent, probe.samples) + " | 温度状态：\(thermalLabel) | 低电量：\(lowPower) | " + probe.backgroundReport
+                                UIPasteboard.general.string = String(format: "Motion120 0.6 | 120请求=%@ | %.1fHz | P50 %.2fms | P95 %.2fms | P99 %.2fms | >12.5ms %.1f%% | n=%d", fixed ? "开" : "关", probe.hz, probe.p50, probe.p95, probe.p99, probe.slowPercent, probe.samples) + " | 温度状态：\(thermalLabel) | 低电量：\(lowPower) | " + probe.backgroundReport
                             }.disabled(probe.samples == 0)
                             Text("仅测本应用 CADisplayLink 回调，不是屏幕物理刷新率，也不是其他 App 的帧率。")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -241,6 +246,7 @@ struct LabView: View {
                                 .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
                         }
                     }
+                    } // Hide all mode-specific diagnostics during blind comparisons.
                 }.padding()
             }.navigationTitle("Motion120")
         }.onAppear { captured = UIScreen.main.isCaptured }
