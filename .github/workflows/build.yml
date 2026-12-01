@@ -1,0 +1,39 @@
+name: Build Motion120 unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare project
+        run: |
+          xcodebuild -version
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+      - name: Build for iPhone
+        run: |
+          set -o pipefail
+          xcodebuild -project Motion120.xcodeproj -scheme Motion120 -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/Motion120.app
+          test -f "$APP/Motion120"
+          test -f "$APP/PlugIns/MotionCapture.appex/MotionCapture"
+          mkdir -p package/Payload
+          ditto "$APP" package/Payload/Motion120.app
+          cd package
+          /usr/bin/zip -qry ../Motion120-v0.1-unsigned.ipa Payload
+          cd ..
+          unzip -t Motion120-v0.1-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Motion120-v0.1-unsigned
+          path: Motion120-v0.1-unsigned.ipa
+          if-no-files-found: error
