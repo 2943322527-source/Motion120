@@ -2,45 +2,71 @@ import SwiftUI
 import UIKit
 import QuartzCore
 
-// A bounded diagnostic, not a global refresh-rate switch. No permanent background mode.
+// One bounded, user-initiated diagnostic task. No renewal or persistent background mode.
 final class CombinedProbe: NSObject, ObservableObject {
     @Published private(set) var armed = false
-    @Published private(set) var report = "尚未进行组合实验"
+    @Published private(set) var report = "尚未进行对照实验"
     private var display: CADisplayLink?
     private var heartbeat: Timer?
     private var armTimeout: Timer?
     private var task: UIBackgroundTaskIdentifier = .invalid
     private var taskNote = "未申请"
-    private var captureAtArm = false
     private var start: Double?
-    private var callbackCount = 0
-    private var lateCallbackCount = 0
-    private var lastCallback: Double?
-    private var heartbeatCount = 0
-    private var lastHeartbeat: Double?
-    private let limit = 15.0
-    private var requested = true
+    private var mode = 0
+    private var limit = 20.0
+    private var counts: [Int] = []
+    private var beats: [Int] = []
+    private var intervals: [Double] = []
+    private var remaining: [(Double, Double)] = []
+    private var lastFrame: Double?
+    private var lastBeat: Double?
+    private var total = 0
+    private var afterTwo = 0
+    private var thermalStart = "未知"
+    private var lowPowerStart = false
+    private var lastCapture = false
 
-    func arm(extended: Bool, fixed: Bool) {
-        if armed { finish(reason: "重新开始") }
-        requested = fixed
-        captureAtArm = UIScreen.main.isCaptured
-        callbackCount = 0; lateCallbackCount = 0; lastCallback = nil
-        heartbeatCount = 0; lastHeartbeat = nil; start = nil
-        taskNote = "未申请"
-        armed = true
-        if extended {
-            task = UIApplication.shared.beginBackgroundTask(withName: "Motion120 bounded diagnostics") { [weak self] in
-                self?.finish(reason: "系统结束短时诊断")
-            }
-            taskNote = task == .invalid ? "申请未获准" : "已取得任务标识（时间由系统决定）"
+    private func thermalLabel() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "正常"
+        case .fair: return "温热"
+        case .serious: return "较高"
+        case .critical: return "严重"
+        @unknown default: return "未知"
         }
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        if fixed { link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120) }
-        link.add(to: .main, forMode: .common)
-        display = link
-        report = "已准备。请在 20 秒内返回桌面，停留约 12 秒后回来。"
-        let timeout = Timer(timeInterval: 20, repeats: false) { [weak self] _ in
+    }
+
+    func arm(mode requested: Int, duration: Int) {
+        if armed { finish(reason: "重新开始") }
+        guard !UIScreen.main.isCaptured else {
+            report = "请先停止屏幕广播、录屏及画中画高刷，再开始无捕获对照。"
+            return
+        }
+        guard ProcessInfo.processInfo.thermalState != .serious,
+              ProcessInfo.processInfo.thermalState != .critical else {
+            report = "设备热状态较高，请冷却后再测试。"
+            return
+        }
+        mode = requested; limit = duration == 60 ? 60 : 20
+        counts = Array(repeating: 0, count: Int(limit))
+        beats = Array(repeating: 0, count: Int(limit))
+        intervals = []; remaining = []; start = nil
+        lastFrame = nil; lastBeat = nil; total = 0; afterTwo = 0
+        thermalStart = thermalLabel(); lowPowerStart = ProcessInfo.processInfo.isLowPowerModeEnabled
+        lastCapture = false; armed = true
+        task = UIApplication.shared.beginBackgroundTask(withName: "Motion120 finite comparison") { [weak self] in
+            self?.finish(reason: "系统结束短时诊断")
+        }
+        taskNote = task == .invalid ? "未获准" : "已取得任务标识"
+        if requested != 0 {
+            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            let rate = Float(requested)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
+            link.add(to: .main, forMode: .common)
+            display = link
+        }
+        report = "已准备（\(requested == 0 ? "无帧率请求" : "\(requested)Hz请求")）。请立即返回桌面；最多观察\(Int(limit))秒，系统可以提前结束。"
+        let timeout = Timer(timeInterval: 15, repeats: false) { [weak self] _ in
             guard let self = self, self.start == nil else { return }
             self.finish(reason: "未及时离开应用")
         }
@@ -52,9 +78,7 @@ final class CombinedProbe: NSObject, ObservableObject {
         guard armed, start == nil else { return }
         armTimeout?.invalidate(); armTimeout = nil
         start = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.heartbeatTick()
-        }
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.heartbeatTick() }
         heartbeat = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -66,18 +90,33 @@ final class CombinedProbe: NSObject, ObservableObject {
     @objc private func tick(_ sender: CADisplayLink) {
         guard let began = start, UIApplication.shared.applicationState == .background else { return }
         let elapsed = ProcessInfo.processInfo.systemUptime - began
-        guard elapsed < limit else { finish(reason: "达到15秒诊断上限"); return }
-        callbackCount += 1
-        if elapsed >= 2 { lateCallbackCount += 1 }
-        lastCallback = elapsed
+        guard elapsed >= 0 else { return }
+        guard elapsed < limit else { finish(reason: "达到诊断上限"); return }
+        counts[Int(elapsed)] += 1; total += 1
+        if elapsed >= 2 {
+            afterTwo += 1
+            if let previous = lastFrame, previous >= 2 { intervals.append((elapsed - previous) * 1000) }
+        }
+        lastFrame = elapsed
     }
 
     private func heartbeatTick() {
         guard let began = start, UIApplication.shared.applicationState == .background else { return }
         let elapsed = ProcessInfo.processInfo.systemUptime - began
-        guard elapsed < limit else { finish(reason: "达到15秒诊断上限"); return }
-        heartbeatCount += 1
-        lastHeartbeat = elapsed
+        guard elapsed >= 0 else { return }
+        guard elapsed < limit else { finish(reason: "达到诊断上限"); return }
+        beats[Int(elapsed)] += 1; lastBeat = elapsed
+        if task != .invalid {
+            let seconds = UIApplication.shared.backgroundTimeRemaining
+            if seconds.isFinite && seconds >= 0 && seconds < 86400,
+               remaining.last.map({ elapsed - $0.0 >= 0.9 }) ?? true {
+                remaining.append((elapsed, seconds))
+            }
+        }
+        if UIScreen.main.isCaptured { lastCapture = true; finish(reason: "检测到屏幕捕获，取消无捕获实验"); return }
+        if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
+            finish(reason: "热状态较高，主动结束")
+        }
     }
 
     func finish(reason: String = "手动停止") {
@@ -85,9 +124,30 @@ final class CombinedProbe: NSObject, ObservableObject {
         display?.invalidate(); display = nil
         heartbeat?.invalidate(); heartbeat = nil
         armTimeout?.invalidate(); armTimeout = nil
-        let end = start.map { ProcessInfo.processInfo.systemUptime - $0 }
+        let end = start.map { max(0, ProcessInfo.processInfo.systemUptime - $0) }
         func seconds(_ value: Double?) -> String { value.map { String(format: "%.2fs", $0) } ?? "无" }
-        report = "Motion120 0.4 | 组合实验 | 捕获（开始时）=\(captureAtArm ? "开" : "关") | 120请求=\(requested ? "开" : "关") | 短时任务=\(taskNote) | 离开至结束=\(seconds(end)) | 后台帧回调=\(callbackCount) | 2秒后帧回调=\(lateCallbackCount) | 最后帧回调=\(seconds(lastCallback)) | 计时器回调=\(heartbeatCount) | 最后计时器=\(seconds(lastHeartbeat)) | 结束=\(reason)"
+        let sorted = intervals.sorted()
+        func percentile(_ q: Double) -> String {
+            guard !sorted.isEmpty else { return "无" }
+            return String(format: "%.2fms", sorted[max(0, Int(ceil(Double(sorted.count) * q)) - 1)])
+        }
+        // Include only seconds that could have been observed; mark incomplete last bin.
+        let span = min(limit, end ?? 0)
+        let bins = min(counts.count, Int(ceil(span)))
+        let table = (0..<bins).map { index in
+            let partial = Double(index + 1) > span ? "*" : ""
+            return "\(index)-\(index+1)\(partial):\(counts[index])/\(beats[index])"
+        }.joined(separator: " ")
+        let rem = remaining.map { String(format: "%.1f:%.1f", $0.0, $0.1) }.joined(separator: " ")
+        let mean = span > 2 && mode != 0 ? String(format: "%.1fHz", Double(afterTwo) / (span - 2)) : "无"
+        report = [
+            "Motion120 0.5 | 无捕获对照 | 请求=\(mode == 0 ? "无DisplayLink" : "\(mode)Hz") | 上限=\(Int(limit))s | 任务=\(taskNote)",
+            "离开至结束=\(seconds(end)) | 帧回调=\(total) | 2秒后=\(afterTwo) | 2秒后全窗口平均=\(mean)",
+            "最后帧=\(seconds(lastFrame)) | 最后计时器=\(seconds(lastBeat)) | P50=\(percentile(0.5)) | P95=\(percentile(0.95)) | P99=\(percentile(0.99)) | 间隔样本=\(sorted.count)",
+            "每秒帧回调/计时器（*不满1秒）：\(table)",
+            "后台剩余时间（离开秒:剩余秒）：\(rem.isEmpty ? "无有效读数" : rem)",
+            "热状态=\(thermalStart)→\(thermalLabel()) | 低电量=\(lowPowerStart)→\(ProcessInfo.processInfo.isLowPowerModeEnabled) | 检测到捕获=\(lastCapture) | 结束=\(reason)"
+        ].joined(separator: "\n")
         start = nil; armed = false
         if task != .invalid {
             let token = task; task = .invalid
