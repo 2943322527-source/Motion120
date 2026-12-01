@@ -115,6 +115,9 @@ struct BroadcastPicker: UIViewRepresentable {
 
 struct LabView: View {
     @StateObject private var probe = FrameProbe()
+    @StateObject private var combo = CombinedProbe()
+    @State private var shortTask = true
+    @State private var comboFixed = true
     @State private var fixed = false
     @State private var measuring = false
     @State private var captured = false
@@ -139,7 +142,7 @@ struct LabView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("实验版 0.3 · Intel 诊断版").font(.subheadline).foregroundStyle(.secondary)
+                    Text("实验版 0.4 · Intel 组合诊断版").font(.subheadline).foregroundStyle(.secondary)
                     GroupBox("A · 本应用帧率测试") {
                         VStack(alignment: .leading, spacing: 12) {
                             Toggle("请求 120 / 120 / 120 Hz", isOn: $fixed)
@@ -147,7 +150,7 @@ struct LabView: View {
                             Button(measuring ? "停止测量" : "开始测量") {
                                 measuring.toggle()
                                 if measuring { probe.begin(fixed: fixed, backgroundTest: backgroundTest) } else { probe.stop() }
-                            }.buttonStyle(.borderedProminent)
+                            }.buttonStyle(.borderedProminent).disabled(combo.armed)
                             Text("回调频率：\(probe.hz, specifier: "%.1f") Hz")
                             Text("P50 回调间隔：\(probe.p50, specifier: "%.2f") ms")
                             Text("P99 回调间隔：\(probe.p99, specifier: "%.2f") ms")
@@ -157,7 +160,7 @@ struct LabView: View {
                             Toggle("后台回调观察（不保活）", isOn: $backgroundTest).disabled(measuring)
                             Text(probe.backgroundReport).font(.footnote).textSelection(.enabled)
                             Button("复制诊断数据") {
-                                UIPasteboard.general.string = String(format: "Motion120 0.3 | 120请求=%@ | %.1fHz | P50 %.2fms | P95 %.2fms | P99 %.2fms | >12.5ms %.1f%% | n=%d", fixed ? "开" : "关", probe.hz, probe.p50, probe.p95, probe.p99, probe.slowPercent, probe.samples) + " | 温度状态：\(thermalLabel) | 低电量：\(lowPower) | " + probe.backgroundReport
+                                UIPasteboard.general.string = String(format: "Motion120 0.4 | 120请求=%@ | %.1fHz | P50 %.2fms | P95 %.2fms | P99 %.2fms | >12.5ms %.1f%% | n=%d", fixed ? "开" : "关", probe.hz, probe.p50, probe.p95, probe.p99, probe.slowPercent, probe.samples) + " | 温度状态：\(thermalLabel) | 低电量：\(lowPower) | " + probe.backgroundReport
                             }.disabled(probe.samples == 0)
                             Text("仅测本应用 CADisplayLink 回调，不是屏幕物理刷新率，也不是其他 App 的帧率。")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -187,8 +190,8 @@ struct LabView: View {
                                 Text("默认").tag(0); Text("60").tag(60); Text("120").tag(120)
                             }.pickerStyle(.segmented)
                             Button(animationRunning ? "停止动画" : "开始动画") { animationRunning.toggle() }
-                                .buttonStyle(.borderedProminent).disabled(measuring || captured)
-                            AnimationTrack(mode: animationMode, running: animationRunning && !measuring && !captured && phase == .active)
+                                .buttonStyle(.borderedProminent).disabled(measuring || captured || combo.armed)
+                            AnimationTrack(mode: animationMode, running: animationRunning && !measuring && !captured && !combo.armed && phase == .active)
                                 .frame(height: 92)
                             Text("比较三个模式的移动圆点。120 是请求值，不是实测屏幕刷新率。")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -202,6 +205,26 @@ struct LabView: View {
                             Text("当前系统：\(UIDevice.current.systemVersion)")
                             Text("当前捕获状态：\(captured ? "捕获中" : "未捕获")")
                         }.frame(maxWidth: .infinity, alignment: .leading).font(.subheadline)
+                    }
+                    GroupBox("E · 后台组合实验（本版重点）") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("先选择是否开启 B，再进入本实验。测试时不要打开敏感页面。")
+                            Text(captured ? "系统报告：捕获中" : "系统报告：未捕获")
+                            Toggle("请求120Hz", isOn: $comboFixed).disabled(combo.armed)
+                            Toggle("短时诊断任务（最多15秒）", isOn: $shortTask).disabled(combo.armed)
+                            Button(combo.armed ? "停止组合实验" : "开始组合实验") {
+                                if combo.armed { combo.finish() }
+                                else {
+                                    probe.stop(); measuring = false; animationRunning = false
+                                    combo.arm(extended: shortTask, fixed: comboFixed)
+                                }
+                            }.buttonStyle(.borderedProminent)
+                            Text(combo.report).font(.footnote).textSelection(.enabled)
+                            Button("复制组合结果") { UIPasteboard.general.string = combo.report }
+                                .disabled(combo.armed || !combo.report.hasPrefix("Motion120"))
+                            Text("计时器仅观察主进程是否还能执行；帧回调只测本应用。短时任务不是永久保活，不保证系统准许15秒，也不能直接控制其他应用。实验结束后，请自行停止 B 广播。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Text("滑动测试区").font(.headline)
                     LazyVStack(spacing: 8) {
@@ -224,9 +247,11 @@ struct LabView: View {
                 captured = UIScreen.main.isCaptured
                 thermal = ProcessInfo.processInfo.thermalState
                 lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                combo.returnedForeground()
                 if probe.returnedForeground() { measuring = false }
             }
             if value == .background {
+                combo.enteredBackground()
                 animationRunning = false
                 if measuring && backgroundTest { probe.enteredBackground() }
                 else { measuring = false; probe.stop() }
@@ -235,6 +260,6 @@ struct LabView: View {
             thermal = ProcessInfo.processInfo.thermalState
         }.onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
             lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        }.onDisappear { probe.stop(); measuring = false; animationRunning = false }
+        }.onDisappear { probe.stop(); combo.finish(reason: "界面关闭"); measuring = false; animationRunning = false }
     }
 }
