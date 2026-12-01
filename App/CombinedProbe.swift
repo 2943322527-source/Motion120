@@ -7,6 +7,20 @@ final class CombinedProbe: NSObject, ObservableObject {
     @Published private(set) var armed = false
     @Published private(set) var blindUsable = false
     @Published private(set) var report = "尚未进行对照实验"
+    @Published private(set) var history: [String] = UserDefaults.standard.stringArray(forKey: "Motion120.final.history") ?? []
+    private var recordHistory = true
+
+    // Only completed reports, bounded local storage; never write on each frame.
+    func archive(_ text: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        history.insert(stamp + "\n" + text, at: 0)
+        if history.count > 30 { history = Array(history.prefix(30)) }
+        UserDefaults.standard.set(history, forKey: "Motion120.final.history")
+    }
+    func clearHistory() {
+        history = []
+        UserDefaults.standard.removeObject(forKey: "Motion120.final.history")
+    }
     private var display: CADisplayLink?
     private var heartbeat: Timer?
     private var armTimeout: Timer?
@@ -37,9 +51,10 @@ final class CombinedProbe: NSObject, ObservableObject {
         }
     }
 
-    func arm(mode requested: Int, duration: Int) {
+    func arm(mode requested: Int, duration: Int, saveHistory: Bool = true) {
         if armed { finish(reason: "重新开始") }
         blindUsable = false
+        recordHistory = saveHistory
         guard !UIScreen.main.isCaptured else {
             report = "请先停止屏幕广播、录屏及画中画高刷，再开始无捕获对照。"
             return
@@ -49,6 +64,11 @@ final class CombinedProbe: NSObject, ObservableObject {
             report = "设备热状态较高，请冷却后再测试。"
             return
         }
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            report = "低电量模式已开启，请关闭后再启动请求。"
+            return
+        }
+        guard [0, 60, 80, 120].contains(requested) else { return }
         mode = requested; limit = duration == 60 ? 60 : 20
         counts = Array(repeating: 0, count: Int(limit))
         beats = Array(repeating: 0, count: Int(limit))
@@ -60,6 +80,7 @@ final class CombinedProbe: NSObject, ObservableObject {
             self?.finish(reason: "系统结束短时诊断")
         }
         taskNote = task == .invalid ? "未获准" : "已取得任务标识"
+        if task == .invalid { finish(reason: "系统未授予后台任务"); return }
         if requested != 0 {
             let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
             let rate = Float(requested)
@@ -115,7 +136,13 @@ final class CombinedProbe: NSObject, ObservableObject {
                 remaining.append((elapsed, seconds))
             }
         }
+        checkConditions()
+    }
+
+    func checkConditions() {
+        guard armed else { return }
         if UIScreen.main.isCaptured { lastCapture = true; finish(reason: "检测到屏幕捕获，取消无捕获实验"); return }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { finish(reason: "开启低电量模式，主动结束"); return }
         if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
             finish(reason: "热状态较高，主动结束")
         }
@@ -145,6 +172,11 @@ final class CombinedProbe: NSObject, ObservableObject {
             && ProcessInfo.processInfo.thermalState != .critical
             && (mode == 0 || ((lastFrame ?? -100) >= span - 1.5 && afterTwo > 0))
         let bins = min(counts.count, Int(ceil(span)))
+        let slowCount = sorted.filter { $0 > 12.5 }.count
+        let longCount = sorted.filter { $0 >= 50 }.count
+        let slowRatio = sorted.isEmpty ? "无" : String(format: "%.1f%%", 100 * Double(slowCount) / Double(sorted.count))
+        let maxGap = sorted.last.map { String(format: "%.2fms", $0) } ?? "无"
+        let tail = mode != 0 && start != nil ? seconds(max(0, span - (lastFrame ?? 0))) : "无"
         let table = (0..<bins).map { index in
             let partial = Double(index + 1) > span ? "*" : ""
             return "\(index)-\(index+1)\(partial):\(counts[index])/\(beats[index])"
@@ -152,17 +184,20 @@ final class CombinedProbe: NSObject, ObservableObject {
         let rem = remaining.map { String(format: "%.1f:%.1f", $0.0, $0.1) }.joined(separator: " ")
         let mean = span > 2 && mode != 0 ? String(format: "%.1fHz", Double(afterTwo) / (span - 2)) : "无"
         report = [
-            "Motion120 0.6 | 无捕获对照 | 请求=\(mode == 0 ? "无DisplayLink" : "\(mode)Hz") | 上限=\(Int(limit))s | 任务=\(taskNote)",
+            "Motion120 1.1 | 无捕获对照 | 请求=\(mode == 0 ? "无DisplayLink" : "\(mode)Hz") | 上限=\(Int(limit))s | 任务=\(taskNote)",
             "离开至结束=\(seconds(end)) | 帧回调=\(total) | 2秒后=\(afterTwo) | 2秒后全窗口平均=\(mean)",
             "最后帧=\(seconds(lastFrame)) | 最后计时器=\(seconds(lastBeat)) | P50=\(percentile(0.5)) | P95=\(percentile(0.95)) | P99=\(percentile(0.99)) | 间隔样本=\(sorted.count)",
+            "回调间隔>12.5ms=\(slowRatio) | ≥50ms次数=\(longCount) | 最大间隔=\(maxGap) | 末尾无回调时长=\(tail)",
             "每秒帧回调/计时器（*不满1秒）：\(table)",
             "后台剩余时间（离开秒:剩余秒）：\(rem.isEmpty ? "无有效读数" : rem)",
             "热状态=\(thermalStart)→\(thermalLabel()) | 低电量=\(lowPowerStart)→\(ProcessInfo.processInfo.isLowPowerModeEnabled) | 检测到捕获=\(lastCapture) | 结束=\(reason)"
         ].joined(separator: "\n")
-        start = nil; armed = false
+        start = nil
         if task != .invalid {
             let token = task; task = .invalid
             UIApplication.shared.endBackgroundTask(token)
         }
+        if recordHistory { archive(report) }
+        armed = false
     }
 }
